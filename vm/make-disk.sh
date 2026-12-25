@@ -10,7 +10,7 @@ set -euo pipefail
 JAI_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 R="$JAI_ROOT/build/rootfs"
 IMG="$JAI_ROOT/vm/jai-test.img"
-STAGE="$(mktemp -d /tmp/jai-stage.XXXXXX)"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/jai-stage.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
 [ -d "$R/boot" ] || { echo "ERROR: no rootfs at $R — run ./build.sh rootfs && sudo ./setup-rootfs.sh first" >&2; exit 1; }

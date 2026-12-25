@@ -53,10 +53,12 @@ else
   CPU_MODEL="max"
 fi
 
+# RAM: base OS idles comfortably in 512 MB. The AI layer (phase2: opencode
+# serve) wants 1 GB+ — raise per-boot without editing: JAI_VM_MEM=1024 ./boot-vm.sh
 exec qemu-system-x86_64 \
   -accel "$ACCEL" \
   -cpu "$CPU_MODEL" \
-  -m 1024 -smp 1 \
+  -m "${JAI_VM_MEM:-512}" -smp 1 \
   -kernel "$K" -initrd "$I" \
   -append "root=/dev/vda rw console=ttyS0 loglevel=4" \
   -drive file="$IMG",format=raw,if=virtio \

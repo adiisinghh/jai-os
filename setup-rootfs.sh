@@ -63,11 +63,11 @@ chroot "$R" bash -c '
 '
 
 echo "[jai] enabling JAI services"
-if chroot "$R" systemctl enable jai-agent.service 2>/dev/null; then
-  echo "[jai]   jai-agent enabled via systemctl"
-else
-  echo "[jai]   systemctl unavailable — boot symlink already in place (verified)"
-fi
+# jai-agent is deliberately NOT enabled here: opencode is baked in by
+# scripts/phase2.sh (the AI layer, built AFTER the base OS boots), and
+# phase2.sh enables the service then. Enabling it now = a crash-looping
+# unit burning CPU at idle on a machine with no brain installed yet.
+echo "[jai]   jai-agent deferred to phase2.sh (AI layer) — no crash-loop at idle"
 
 echo "[jai] configuring VM networking (2026-10-27: minbase has no network stack)"
 # systemd-networkd ships IN the systemd package — it only needs a .network

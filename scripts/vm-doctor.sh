@@ -119,6 +119,27 @@ case "$CAPSUM" in
   *) bad "capabilities.json missing/unreadable - fix: sudo jai-capabilities --write" ;;
 esac
 
+echo "--- tier-1 local brain (asm-llm)"
+if [ -x /usr/local/bin/jai-tier1-llm ] && [ -f /var/lib/jai/models/qwen3-0.6b-q8_0.asmbin ]; then
+  ok "tier-1 engine + model present ($(du -h /var/lib/jai/models/qwen3-0.6b-q8_0.asmbin | awk '{print $1}'))"
+  case "$RESP" in
+    *jai_tier1_ask*) ok "jai-mcp advertises jai_tier1_ask" ;;
+    *) warn "jai-mcp has no jai_tier1_ask - old build; run scripts/vm-update.sh" ;;
+  esac
+  if [ "${JAI_TIER1_SMOKE:-0}" = "1" ]; then
+    if timeout 180 /usr/local/bin/jai-tier1-llm -m /var/lib/jai/models/qwen3-0.6b-q8_0.asmbin \
+         --pretok -p "What is 2+2? Just the number." -n 8 -t 2 >/dev/null 2>&1; then
+      ok "tier-1 smoke ask passed"
+    else
+      bad "tier-1 smoke ask FAILED (CPU lacks AVX2/FMA/F16C?)"
+    fi
+  else
+    info "tier-1 smoke skipped (set JAI_TIER1_SMOKE=1 to run a live ask, ~seconds)"
+  fi
+else
+  warn "tier-1 not installed - optional; installs via phase2 step 5p"
+fi
+
 echo "--- brain (opencode)"
 OC="$(command -v opencode || true)"
 if [ -n "$OC" ]; then

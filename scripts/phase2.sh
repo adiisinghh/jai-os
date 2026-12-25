@@ -333,6 +333,37 @@ install -m 0644 "$JAI_ROOT/rootfs/overlay/etc/systemd/system/jai-capabilities.se
 chroot "$R" systemctl enable jai-capabilities.service 2>/dev/null \
   || warn "could not enable jai-capabilities.service in the rootfs"
 
+# ---------------- 5p: tier-1 local brain (asm-llm Qwen3-0.6B, llm.asm) -----
+# The 33 KB pure-NASM zero-libc engine (alesha-pro/llm.asm Phase 1) + its
+# exported .asmbin model. Unlike 5m/5n/5o this is NOT compiled in-chroot:
+# the engine is a static binary with no libc — build it on the host once
+# (make -C llm.asm inference), export the model on the host (numpy only),
+# then stage both artifacts in. The model is ~614 MB and loads ONLY per
+# ask (jai_tier1_ask MCP tool) — zero idle RAM/CPU. Artifact sources are
+# overridable: JAI_TIER1_BIN / JAI_TIER1_MODEL. Missing artifacts SKIP the
+# step with a warning (the OS + cloud brain still bake fine without tier-1)
+# instead of failing the whole phase2 run.
+TIER1_BIN_SRC="${JAI_TIER1_BIN:-$JAI_ROOT/build/tier1/jai-tier1-llm}"
+TIER1_MODEL_SRC="${JAI_TIER1_MODEL:-$JAI_ROOT/build/tier1/qwen3-0.6b-q8_0.asmbin}"
+msg "5p. tier-1 local brain (asm-llm engine + Qwen3-0.6B model)"
+if [ -x "$TIER1_BIN_SRC" ] && [ -f "$TIER1_MODEL_SRC" ]; then
+  install -D -m 0755 "$TIER1_BIN_SRC" "$R/usr/local/bin/jai-tier1-llm"
+  install -D -m 0644 "$TIER1_MODEL_SRC" "$R/var/lib/jai/models/qwen3-0.6b-q8_0.asmbin"
+  chown -R 1000:1000 "$R/var/lib/jai/models"
+  # smoke test in the chroot (static zero-libc binary: no /proc needed).
+  # Warn, don't die: a guest CPU without AVX2 must not block the bake.
+  if chroot "$R" /usr/local/bin/jai-tier1-llm -m /var/lib/jai/models/qwen3-0.6b-q8_0.asmbin \
+       --pretok -p "Say hi" -n 4 -t 1 >/dev/null 2>&1; then
+    msg "    tier-1 smoke test passed in chroot"
+  else
+    warn "tier-1 smoke test FAILED in chroot (guest CPU lacks AVX2/FMA/F16C?) - jai_tier1_ask will report it"
+  fi
+else
+  warn "tier-1 artifacts missing (bin: $TIER1_BIN_SRC model: $TIER1_MODEL_SRC) - SKIPPING 5p"
+  warn "  build on host: make -C <llm.asm> inference && strip build/asm-llm > build/tier1/jai-tier1-llm"
+  warn "  export model:  python3 <llm.asm>/scripts/export_gguf_qwen3.py --gguf <Qwen3-0.6B-Q8_0.gguf> --out build/tier1/qwen3-0.6b-q8_0.asmbin"
+fi
+
 # --------------------------------------------------------- service check ---
 # Enable explicitly — the overlay copy alone does not enable units, and a
 # rootfs built before jai-link.service existed will not have it enabled.
@@ -357,7 +388,9 @@ cat <<EOF
         /usr/local/bin/opencode            (the brain, headless HTTP agent)
         /etc/jai/opencode.json             (persona + permissions + MCP wiring)
         /etc/jai/IDENTITY.md               (who JAI is)
-        /usr/bin/jai-mcp                   (the hands: C MCP server, Phase 3b)
+        /usr/bin/jai-mcp                   (the hands: C MCP server, Phase 3b; jai_tier1_ask since v1.2.0)
+        /usr/local/bin/jai-tier1-llm       (tier-1 engine, 33 KB asm binary - if 5p ran)
+        /var/lib/jai/models/qwen3-0.6b-q8_0.asmbin  (tier-1 model ~614 MB, on-demand - if 5p ran)
         /usr/bin/jai-eventd                (the reflex arc: event capture, Phase 3c)
         /usr/local/bin/jai                 (one-shot brain wrapper, JAI_MODEL override)
         /usr/local/bin/jai-heartbeat-beat  (heartbeat pulse + event delta)

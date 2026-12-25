@@ -31,6 +31,10 @@
  *   service_restart     the one privileged door (double-locked, jai-* only)
  *   jai_events          recent kernel events from jai-eventd's JSONL
  *                       capture (Phase 3c reflex arc) - v1.1.0
+ *   jai_tier1_ask       local asm-llm Qwen3-0.6B one-shot (tier-1 quick
+ *                       brain, llm.asm Phase 1 engine) - v1.2.0. Loads the
+ *                       ~614 MB model only for the ask, exits after: zero
+ *                       idle RAM/CPU cost when nobody is asking.
  *
  * Daemon caveat: jai-agent.service sets NoNewPrivileges=yes, so when the
  * MCP server runs under the hardened daemon, sudo CANNOT elevate (setuid is
@@ -64,7 +68,7 @@
 #include <unistd.h>
 
 #define SERVER_NAME    "jai-mcp"
-#define SERVER_VERSION "1.1.0"
+#define SERVER_VERSION "1.2.0"
 
 #define MAX_LINE      (1u << 20)   /* cap on one inbound JSON-RPC message */
 #define OUT_CAP       8192         /* cap on captured subprocess output  */
@@ -76,6 +80,10 @@
 #define MAX_KEY       64
 #define EVENTS_FILE   "/var/lib/jai/events.jsonl"  /* jai-eventd capture  */
 #define EVENTS_TAIL   (64 * 1024)  /* max JSONL tail read per call        */
+#define TIER1_BIN     "/usr/local/bin/jai-tier1-llm"            /* asm-llm */
+#define TIER1_MODEL   "/var/lib/jai/models/qwen3-0.6b-q8_0.asmbin"
+#define TIER1_TIMEOUT 180          /* cold model load + slow TCG guests   */
+#define MAX_PROMPT    2000
 
 static const char *JAI_UNITS[] = {
     "jai-agent.service", "jai-eventd.service", "jai-gateway.service",
@@ -182,9 +190,11 @@ static long arg_int(json_object *args, const char *key, long dflt)
 
 static void alarm_handler(int sig) { (void)sig; }  /* just interrupts waitpid */
 
-static int run_capture(char *const argv[], char *out, size_t cap)
+/* Watchdog armed BEFORE the read loop: a child that produces no output
+ * (cold model load) is still bounded by timeout_s. */
+static int run_capture_timed(char *const argv[], char *out, size_t cap, int timeout_s)
 {
-    int pfd[2], rc = 0;
+    int pfd[2], rc = 0, watchdog = 0;
     pid_t pid;
     ssize_t r;
     size_t got = 0;
@@ -208,32 +218,35 @@ static int run_capture(char *const argv[], char *out, size_t cap)
     }
 
     close(pfd[1]);
+    alarm((unsigned)timeout_s);
     while ((r = read(pfd[0], out + got, cap - 1 - got)) > 0) {
         got += (size_t)r;
         if (got >= cap - 1) break;         /* overflow tail dropped */
     }
+    if (r < 0 && errno == EINTR) watchdog = 1;
     close(pfd[0]);
     out[got] = '\0';
     rtrim(out);
     got = strlen(out);
 
-    alarm(CMD_TIMEOUT);
-    if (waitpid(pid, &rc, 0) < 0) {
-        alarm(0);
-        if (errno == EINTR) {              /* watchdog fired */
-            kill(pid, SIGKILL);
-            waitpid(pid, &rc, 0);
-            bfmt(out, &got, cap, "\n[jai-mcp: child killed after %ds]", CMD_TIMEOUT);
-            return -1;
-        }
-        bfmt(out, &got, cap, "\n[jai-mcp: waitpid: %s]", strerror(errno));
+    if (!watchdog && waitpid(pid, &rc, 0) < 0 && errno == EINTR)
+        watchdog = 1;
+    alarm(0);
+    if (watchdog) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &rc, 0);
+        bfmt(out, &got, cap, "\n[jai-mcp: child killed after %ds]", timeout_s);
         return -1;
     }
-    alarm(0);
 
     if (WIFEXITED(rc))   return WEXITSTATUS(rc);
     if (WIFSIGNALED(rc)) return 128 + WTERMSIG(rc);
     return -1;
+}
+
+static int run_capture(char *const argv[], char *out, size_t cap)
+{
+    return run_capture_timed(argv, out, cap, CMD_TIMEOUT);
 }
 
 /* ------------------------------ MCP plumbing ---------------------------- */
@@ -757,6 +770,81 @@ static json_object *tool_events(json_object *args)
     return text_result(out, 0);
 }
 
+/* Tier-1 quick brain: one-shot local Qwen3-0.6B via the llm.asm pure-NASM
+ * engine (zero libc, static). Fast/local/offline — for quick judgments,
+ * classification and short answers, NOT deep work (that is the brain's).
+ * The model (~614 MB) is paged in only for this call and released on exit,
+ * so idle cost is zero. Stats lines ([asm-llm] prefill/decode) go to the
+ * child's stderr, which run_capture merges — they are filtered out here. */
+static json_object *tool_tier1_ask(json_object *args)
+{
+    const char *prompt = arg_string(args, "prompt");
+    long max_tokens = arg_int(args, "max_tokens", 128);
+    long threads = arg_int(args, "threads", 0);
+    char out[16 * 1024]; size_t got = 0;
+    char ntokbuf[16], thrbuf[16];
+    const unsigned char *p;
+    int rc;
+    char *argv[12];
+
+    if (!prompt || !*prompt)
+        return text_result("jai_tier1_ask: missing/empty prompt", 1);
+    if (strlen(prompt) > MAX_PROMPT)
+        return text_result("jai_tier1_ask: prompt too long (max 2000 chars)", 1);
+    for (p = (const unsigned char *)prompt; *p; p++) {
+        if ((*p < 0x20 && *p != '\n' && *p != '\t') || *p == 0x7f)
+            return text_result("jai_tier1_ask: prompt holds control characters", 1);
+    }
+    if (access(TIER1_BIN, X_OK) != 0)
+        return text_result("tier-1 engine not installed at " TIER1_BIN
+                           " - bake step 5p (scripts/phase2.sh) installs it", 1);
+    if (access(TIER1_MODEL, R_OK) != 0)
+        return text_result("tier-1 model missing at " TIER1_MODEL
+                           " - bake step 5p (scripts/phase2.sh) installs it", 1);
+
+    if (max_tokens < 1)   max_tokens = 1;
+    if (max_tokens > 256) max_tokens = 256;
+    if (threads < 1) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        threads = n > 0 ? n : 1;
+        if (threads > 4) threads = 4;
+    }
+    if (threads > 8) threads = 8;
+    snprintf(ntokbuf, sizeof ntokbuf, "%ld", max_tokens);
+    snprintf(thrbuf, sizeof thrbuf, "%ld", threads);
+
+    argv[0] = TIER1_BIN;
+    argv[1] = "-m";       argv[2] = TIER1_MODEL;
+    argv[3] = "--pretok";
+    argv[4] = "-p";       argv[5] = (char *)prompt;
+    argv[6] = "-n";       argv[7] = ntokbuf;
+    argv[8] = "-t";       argv[9] = thrbuf;
+    argv[10] = NULL;
+
+    rc = run_capture_timed(argv, out, sizeof out, TIER1_TIMEOUT);
+    if (rc != 0) {
+        bfmt(out, &got, sizeof out,
+             "\n[jai_tier1_ask: engine exit %d]", rc);
+        return text_result(out, 1);
+    }
+
+    /* strip [asm-llm] stats lines (merged stderr), keep the answer */
+    {
+        char clean[16 * 1024]; size_t cgot = 0;
+        char *save = NULL, *line = strtok_r(out, "\n", &save);
+        while (line) {
+            if (strncmp(line, "[asm-llm]", 9) != 0 && strncmp(line, "[jai-mcp", 8) != 0) {
+                if (cgot) bappend(clean, &cgot, sizeof clean, "\n");
+                bappend(clean, &cgot, sizeof clean, line);
+            }
+            line = strtok_r(NULL, "\n", &save);
+        }
+        if (!cgot)
+            return text_result("tier-1 engine answered with nothing", 1);
+        return text_result(clean, 0);
+    }
+}
+
 /* ------------------------------ tools/list ------------------------------ */
 
 static json_object *mk_tool(const char *name, const char *desc, json_object *schema)
@@ -796,11 +884,12 @@ static json_object *str_prop(const char *desc, int max_len)
 static json_object *handle_tools_list(void)
 {
     json_object *arr = json_object_new_array();
-    json_object *p_event, *p_dmesg, *p_events, *p_mem, *p_memc, *p_du, *p_un;
+    json_object *p_event, *p_dmesg, *p_events, *p_mem, *p_memc, *p_du, *p_un, *p_t1;
     const char *req_text[]  = { "text" };
     const char *req_key[]   = { "key" };
     const char *req_keyc[]  = { "key", "content" };
     const char *req_unit[]  = { "unit" };
+    const char *req_prompt[] = { "prompt" };
 
     /* jai_kernel_event: { text } */
     p_event = json_object_new_object();
@@ -840,6 +929,23 @@ static json_object *handle_tools_list(void)
     /* disk_usage: { path } */
     p_du = json_object_new_object();
     json_object_object_add(p_du, "path", str_prop("absolute path to inspect (default /)", 0));
+
+    /* jai_tier1_ask: { prompt, max_tokens?, threads? } */
+    p_t1 = json_object_new_object();
+    json_object_object_add(p_t1, "prompt",
+        str_prop("question for the local tier-1 model, max 2000 chars", MAX_PROMPT));
+    {
+        json_object *mi = json_object_new_object();
+        json_object_object_add(mi, "type", json_object_new_string("integer"));
+        json_object_object_add(mi, "description",
+            json_object_new_string("max new tokens (1-256, default 128)"));
+        json_object_object_add(p_t1, "max_tokens", mi);
+        json_object *ti = json_object_new_object();
+        json_object_object_add(ti, "type", json_object_new_string("integer"));
+        json_object_object_add(ti, "description",
+            json_object_new_string("threads (1-8, default: cores capped at 4)"));
+        json_object_object_add(p_t1, "threads", ti);
+    }
 
     /* service_status / service_restart: { unit } */
     p_un = json_object_new_object();
@@ -885,6 +991,12 @@ static json_object *handle_tools_list(void)
         "Restart a jai-* systemd unit via the sudo allowlist - the only privileged "
         "action JAI has (gated in this server AND in /etc/sudoers.d/jai-mcp).",
         schema_obj(p_un, req_unit, 1)));
+    json_object_array_add(arr, mk_tool("jai_tier1_ask",
+        "Ask the local tier-1 brain (Qwen3-0.6B, pure-assembly engine, offline): "
+        "quick judgments, classification and short factual asks - fast and free, "
+        "but shallow. Loads the ~614 MB model per call (seconds), so avoid "
+        "trivial lookups the other tools answer instantly.",
+        schema_obj(p_t1, req_prompt, 1)));
 
     json_object *res = json_object_new_object();
     json_object_object_add(res, "tools", arr);
@@ -916,6 +1028,7 @@ static json_object *handle_tools_call(json_object *params)
     else if (!strcmp(name, "disk_usage"))        return tool_disk_usage(args);
     else if (!strcmp(name, "service_status"))    return tool_service_status(args);
     else if (!strcmp(name, "service_restart"))   return tool_service_restart(args);
+    else if (!strcmp(name, "jai_tier1_ask"))      return tool_tier1_ask(args);
 
     snprintf(b, sizeof b, "unknown tool: %s", name);
     return text_result(b, 1);
